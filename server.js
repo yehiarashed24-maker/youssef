@@ -184,6 +184,8 @@ app.get('/api/portfolio', (_req, res) => {
   res.json({
     works: sorted.map(hydrateWork),
     profile: hydrateProfile(data.profile),
+    uploadMode: 'local',
+    storageReady: true,
   });
 });
 
@@ -276,9 +278,10 @@ app.post('/api/admin/works', requireAdmin, workUploadFields, (req, res) => {
   return res.status(201).json({ work: hydrateWork(item) });
 });
 
-app.patch('/api/admin/works/:id', requireAdmin, workUploadFields, (req, res) => {
+const handlePatchWork = (req, res) => {
+  const workId = req.params.id || req.query?.id || req.body?.id;
   const data = readPortfolio();
-  const idx = data.works.findIndex((w) => w.id === req.params.id);
+  const idx = data.works.findIndex((w) => w.id === workId);
   if (idx === -1) {
     if (req.files?.file?.[0]) removeUploadedFile(req.files.file[0].filename);
     if (req.files?.poster?.[0]) removeUploadedFile(req.files.poster[0].filename);
@@ -345,11 +348,15 @@ app.patch('/api/admin/works/:id', requireAdmin, workUploadFields, (req, res) => 
   data.works[idx] = updated;
   savePortfolio(data);
   return res.json({ work: hydrateWork(updated) });
-});
+};
 
-app.delete('/api/admin/works/:id', requireAdmin, (req, res) => {
+app.patch('/api/admin/works/:id', requireAdmin, workUploadFields, handlePatchWork);
+app.patch('/api/admin/works', requireAdmin, workUploadFields, handlePatchWork);
+
+const handleDeleteWork = (req, res) => {
+  const workId = req.params.id || req.query?.id;
   const data = readPortfolio();
-  const idx = data.works.findIndex((w) => w.id === req.params.id);
+  const idx = data.works.findIndex((w) => w.id === workId);
   if (idx === -1) return res.status(404).json({ error: 'Work not found.' });
 
   const [removed] = data.works.splice(idx, 1);
@@ -360,7 +367,10 @@ app.delete('/api/admin/works/:id', requireAdmin, (req, res) => {
   });
   savePortfolio(data);
   return res.json({ ok: true });
-});
+};
+
+app.delete('/api/admin/works/:id', requireAdmin, handleDeleteWork);
+app.delete('/api/admin/works', requireAdmin, handleDeleteWork);
 
 app.post('/api/admin/reorder', requireAdmin, (req, res) => {
   const orderedIds = Array.isArray(req.body?.orderedIds) ? req.body.orderedIds : [];

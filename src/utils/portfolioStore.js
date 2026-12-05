@@ -1,4 +1,7 @@
+import { upload as blobUpload } from '@vercel/blob/client';
+
 const TOKEN_KEY = 'yr_admin_token';
+let detectedUploadMode = 'blob';
 
 export function getAdminToken() {
   return sessionStorage.getItem(TOKEN_KEY) || '';
@@ -29,7 +32,7 @@ async function parseResponse(res) {
   return json;
 }
 
-/* Upload FormData with live percentage progress (great for large videos) */
+/* Local FormData upload with live percentage progress */
 function uploadFormData(method, url, formData, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -59,6 +62,24 @@ function uploadFormData(method, url, formData, onProgress) {
     xhr.onerror = () => reject(new Error('Network error while uploading.'));
     xhr.send(formData);
   });
+}
+
+/* Direct-to-Vercel-Blob streaming upload (supports huge videos — no 4.5MB API limit) */
+async function uploadToVercelBlob(file, folder, onProgress) {
+  const safeName = (file.name || 'media').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const pathname = `${folder}/${Date.now()}_${safeName}`;
+  const result = await blobUpload(pathname, file, {
+    access: 'public',
+    handleUploadUrl: '/api/admin/upload',
+    multipart: file.size > 5 * 1024 * 1024,
+    clientPayload: JSON.stringify({ token: getAdminToken() }),
+    onUploadProgress: (evt) => {
+      if (typeof onProgress === 'function' && typeof evt?.percentage === 'number') {
+        onProgress(Math.round(evt.percentage));
+      }
+    },
+  });
+  return result.url;
 }
 
 /* Generate a crisp JPEG thumbnail from a video file before upload */
@@ -140,6 +161,9 @@ export async function fetchPortfolio(fallbackProfile) {
   try {
     const res = await fetch('/api/portfolio', { cache: 'no-store' });
     const data = await parseResponse(res);
+    if (data.uploadMode === 'local' || data.uploadMode === 'blob') {
+      detectedUploadMode = data.uploadMode;
+    }
     return {
       works: Array.isArray(data.works) ? data.works : [],
       profile: { ...fallbackProfile, ...(data.profile || {}) },
@@ -206,6 +230,47 @@ export async function addWorkItem(
   },
   onProgress
 ) {
+  if (detectedUploadMode === 'blob') {
+    let mediaUrl = '';
+    let posterUrl = '';
+    let resolvedType = mediaType || 'image';
+
+    if (file) {
+      resolvedType = file.type.startsWith('video/') ? 'video' : 'image';
+      mediaUrl = await uploadToVercelBlob(file, 'works', onProgress);
+
+      let effectivePoster = posterFile || null;
+      if (!effectivePoster && resolvedType === 'video') {
+        effectivePoster = await captureVideoPoster(file);
+      }
+      if (effectivePoster) {
+        posterUrl = await uploadToVercelBlob(effectivePoster, 'posters');
+      }
+    } else if (posterFile) {
+      posterUrl = await uploadToVercelBlob(posterFile, 'posters', onProgress);
+    }
+
+    const res = await fetch('/api/admin/works', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        title: title.trim(),
+        place: place.trim(),
+        category: category || 'Cinema & Docs',
+        year: year.trim(),
+        note: note.trim(),
+        featured: Boolean(featured),
+        mediaType: resolvedType,
+        mediaUrl,
+        posterUrl,
+        remoteUrl: mediaUrl ? '' : (remoteUrl || '').trim(),
+        remotePosterUrl: posterUrl ? '' : (remotePosterUrl || '').trim(),
+      }),
+    });
+    return parseResponse(res);
+  }
+
+  /* Local Express disk server path */
   const fd = new FormData();
   fd.append('title', title.trim());
   fd.append('place', place.trim());
@@ -232,6 +297,29 @@ export async function addWorkItem(
 }
 
 export async function updateWorkItem(id, patch, newFile, newPosterFile, onProgress) {
+  if (detectedUploadMode === 'blob') {
+    const payload = { ...patch, id };
+
+    if (newFile) {
+      payload.mediaType = newFile.type.startsWith('video/') ? 'video' : 'image';
+      payload.mediaUrl = await uploadToVercelBlob(newFile, 'works', onProgress);
+      if (!newPosterFile && payload.mediaType === 'video') {
+        const autoPoster = await captureVideoPoster(newFile);
+        if (autoPoster) newPosterFile = autoPoster;
+      }
+    }
+    if (newPosterFile) {
+      payload.posterUrl = await uploadToVercelBlob(newPosterFile, 'posters');
+    }
+
+    const res = await fetch(`/api/admin/works?id=${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    return parseResponse(res);
+  }
+
   const fd = new FormData();
   if (patch.title !== undefined) fd.append('title', patch.title);
   if (patch.place !== undefined) fd.append('place', patch.place);
@@ -254,11 +342,11 @@ export async function updateWorkItem(id, patch, newFile, newPosterFile, onProgre
     fd.append('poster', newPosterFile);
   }
 
-  return uploadFormData('PATCH', `/api/admin/works/${encodeURIComponent(id)}`, fd, onProgress);
+  return uploadFormData('PATCH', `/api/admin/works?id=${encodeURIComponent(id)}`, fd, onProgress);
 }
 
 export async function deleteWorkItem(id) {
-  const res = await fetch(`/api/admin/works/${encodeURIComponent(id)}`, {
+  const res = await fetch(`/api/admin/works?id=${encodeURIComponent(id)}`, {
     method: 'DELETE',
     headers: authHeaders(),
   });
@@ -276,6 +364,31 @@ export async function reorderWorks(orderedIds) {
 
 /* ── ADMIN PROFILE ── */
 export async function saveProfile(profileData, portraitFile, removePortrait = false) {
+  if (detectedUploadMode === 'blob') {
+    const payload = {
+      name: profileData.name || '',
+      role: profileData.role || '',
+      location: profileData.location || '',
+      phone: profileData.phone || '',
+      email: profileData.email || '',
+      intro: profileData.intro || '',
+      bio1: profileData.bio1 || '',
+      bio2: profileData.bio2 || '',
+      removePortrait,
+    };
+
+    if (portraitFile) {
+      payload.portraitUrl = await uploadToVercelBlob(portraitFile, 'profile');
+    }
+
+    const res = await fetch('/api/admin/profile', {
+      method: 'PUT',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    return parseResponse(res);
+  }
+
   const fd = new FormData();
   fd.append('name', profileData.name || '');
   fd.append('role', profileData.role || '');
